@@ -64,6 +64,19 @@ for seats in (2,3):
         assert coop['phase']=='play'
     assert coop['zombie']['spawned']>starting,('no wave after 3 complete rotations',seats)
 
+# Room-authoritative interval overrides the legacy three-cycle default.
+for interval in (1,2,3,4,5,6):
+    timed=new_zombie('endless');timed['zombieWaveInterval']=interval
+    for cycle in range(1,interval*2+1):
+        before=timed['zombie']['spawned'];events=[]
+        g._siege_zombie_round(timed,1,[],snap_for(timed),events,None)
+        expect_spawn=(cycle%interval==0)
+        assert bool([e for e in events if e[0]=='zombieWave'])==expect_spawn,(interval,cycle)
+        assert timed['zombie']['wave']==1+cycle//interval,(interval,cycle)
+        if not expect_spawn:assert timed['zombie']['spawned']==before,(interval,cycle)
+assert g._siege_zombie_wave_interval({'zombieWaveInterval':True})==3
+assert g._siege_zombie_wave_interval({'zombieWaveInterval':42})==3
+
 finite=new_zombie('classic');before=finite['zombie']['spawned']
 g._siege_zombie_round(finite,1,[],snap_for(finite),[],None)
 assert finite['zombie']['wave']==1 and finite['zombie']['spawned']==before
