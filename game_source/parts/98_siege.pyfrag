@@ -380,8 +380,12 @@ def _siege_field(r):
         _siege_install_cannons(r)
 
 # Cooperative theme: one authoritative shared core. An enemy phase follows
-# each complete team firing cycle; endless reinforcements arrive every 3 cycles.
+# each complete team firing cycle; endless reinforcements follow the room setting.
 _SIEGE_ZOMBIE_ENDLESS_SPAWN_EVERY=3
+_SIEGE_ZOMBIE_WAVE_INTERVALS=(1,2,3,4,5,6)
+def _siege_zombie_wave_interval(r):
+    value=r.get('zombieWaveInterval',_SIEGE_ZOMBIE_ENDLESS_SPAWN_EVERY)
+    return value if type(value) is int and value in _SIEGE_ZOMBIE_WAVE_INTERVALS else _SIEGE_ZOMBIE_ENDLESS_SPAWN_EVERY
 _SIEGE_ZOMBIE_WAVES=(
     ('walker','walker','walker'),
     ('walker','runner','shield','pole'),
@@ -542,7 +546,7 @@ def _siege_zombie_spawn(r,opening=False):
         # The sixth enemy tier continues indefinitely, with modest increasing pressure.
         # Scale reinforcements by spawned groups, not raw enemy-action rounds.
         # Tier 6 first appears on the fifth reinforcement (round 16).
-        extra=min(5,max(0,(state['round']-1)//_SIEGE_ZOMBIE_ENDLESS_SPAWN_EVERY-5))
+        extra=min(5,max(0,(state['round']-1)//_siege_zombie_wave_interval(r)-5))
         lineup.extend(_SIEGE_ZOMBIE_WAVES[-1][j%len(_SIEGE_ZOMBIE_WAVES[-1])] for j in range(extra))
     spawned=0
     for j,kind in enumerate(lineup):
@@ -765,9 +769,9 @@ def _siege_zombie_round(r,t,frames,snap,events,physics=None):
         frames.append(snap(t,None))
     elif state.get('endless'):
         # Enemy movement/attacks happen every complete team cycle, but fresh
-        # reinforcements arrive only after three completed team cycles.
+        # reinforcements arrive at the configured full-team cycle interval.
         # The initial tier-1 wave is already on the map at round 1.
-        if (state['round']-1)%_SIEGE_ZOMBIE_ENDLESS_SPAWN_EVERY==0:
+        if (state['round']-1)%_siege_zombie_wave_interval(r)==0:
             state['wave']=min(state['totalWaves'],state['wave']+1)
             before=state['spawned']
             _siege_zombie_spawn(r)
