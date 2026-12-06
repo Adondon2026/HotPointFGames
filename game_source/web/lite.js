@@ -151,6 +151,60 @@ start.addEventListener('click',e=>{if(state?.mode==='siege'){e.preventDefault();
 $('liteSolo').onclick=async()=>{if(state?.mode==='siege'){openSiegeStart('solo_start');return}while(siegeSaving)await sleep(40);await action('solo_start')};$('liteReplay').onclick=async()=>{const d=await action('reset');if(d?.ok){if(state.players.filter(p=>!p.isBot).length===1)await action('solo_start');else if(state.canStart)await action('start')}};
 for(const id of ['Cards','Dice','Draw','Ddz','Chuanma']){const el=$('mode'+id);el.setAttribute('role','button');el.tabIndex=0;el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click()}}}
 const dialogs=liteHTML('liteDialogs',`<div class="modal lite-modal hidden" id="liteInviteModal"><div class="sheet"><div class="sheet-head"><h2>邀请朋友</h2><button class="icon-btn" id="liteInviteClose">×</button></div><p class="muted">朋友连接同一个热点 / Wi-Fi，再扫描二维码。扫码进入本房间后可登录自己的本地账户。</p><select id="liteAddress"></select><input id="liteManualAddress" class="hidden" placeholder="例如 192.168.43.1" inputmode="url"><img id="liteQR" class="lite-qr" alt="房间邀请二维码"><div id="liteInviteUrl" class="lite-invite-url"></div><button class="full secondary" id="liteCopy" style="margin-top:12px">复制邀请链接</button></div></div><div class="modal lite-modal hidden" id="liteProfileModal"><div class="sheet"><div class="sheet-head"><h2>我的战绩</h2><button class="icon-btn" id="liteProfileClose">×</button></div><div id="liteProfileBody"></div></div></div>`);document.body.appendChild(dialogs);
+
+/* Endless co-op checkpoints live behind one contextual lobby action. */
+const siegeSavesEntry=document.createElement('button');siegeSavesEntry.type='button';
+siegeSavesEntry.className='lite-link hidden';siegeSavesEntry.textContent='存档';
+current.querySelector('.lite-context-actions').append(siegeSavesEntry);
+const siegeSavesModal=liteHTML('siegeSavesMount',`<div class="modal lite-modal hidden" id="siegeSavesModal"><div class="sheet"><div class="sheet-head"><h2>无尽尸潮 · 存档</h2><button class="icon-btn" id="siegeSavesClose" aria-label="关闭">×</button></div><div id="siegeSavesList" style="display:grid;gap:8px;margin:12px 0"></div><div class="muted" style="font-size:12px">自动存档在每轮全队炮击结束后更新。手动存档可在对局内的房间菜单中保存。存档保存在本游戏服务器，不与房间码或 IP 绑定。</div><div id="siegeSavesGuest" style="display:grid;gap:8px;margin-top:12px"><button class="secondary" id="siegeSavesCopy">复制本机恢复码</button><div class="muted">如果服务器地址变化，在新地址下输入之前复制的恢复码。</div><input id="siegeSavesRecoverInput" autocomplete="off" spellcheck="false" maxlength="60" placeholder="粘贴旧恢复码"><button class="secondary" id="siegeSavesRecover">恢复游客存档</button></div><div id="siegeSavesStatus" role="status" style="margin-top:8px;font-size:12px"></div></div></div>`);
+document.body.append(siegeSavesModal);
+let siegeSavesKey='';
+function renderSiegeSaveRows(data){
+ const list=$('siegeSavesList');list.replaceChildren();
+ siegeSavesKey=data.recoveryKey||'';
+ $('siegeSavesGuest').classList.toggle('hidden',!siegeSavesKey&&!!liteProfile);
+ const saves=data.saves||[];
+ if(!saves.length){const p=document.createElement('p');p.className='muted';p.textContent='还没有存档。开始无尽尸潮并完成一轮炮击后，将自动记录进度。';list.append(p);return;}
+ for(const save of saves){
+  const row=document.createElement('div');row.style.cssText='padding:10px;border:1px solid #56645c;border-radius:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  const label=document.createElement('div');label.style.flex='1 1 140px';
+  const name=document.createElement('strong');name.textContent=(save.slot==='auto'?'自动存档':'手动存档')+' · 第'+save.round+'轮';
+  const desc=document.createElement('div');desc.className='muted';desc.textContent='第'+save.wave+'阶 · '+save.players+'人 · 每'+save.interval+'轮增援 · '+new Date(save.updated*1000).toLocaleString();
+  label.append(name,desc);
+  const btn=document.createElement('button');btn.className='green';btn.textContent='读取';btn.disabled=!state?.isHost;
+  btn.onclick=async()=>{if(!confirm('将当前房间切换到这个存档，确认读取？'))return;
+    const d=await action('siege_save_load',{slot:save.slot});
+    if(d?.loaded){$('siegeSavesModal').classList.add('hidden');toast('已读取存档');}
+    else $('siegeSavesStatus').textContent=d?.error||'读取失败';};
+  row.append(label,btn);list.append(row);
+ }
+}
+async function openSiegeSaves(){
+ if(!state?.isHost)return;
+ $('siegeSavesStatus').textContent='';
+ $('siegeSavesModal').classList.remove('hidden');
+ const d=await action('siege_save_list');
+ if(d?.saves)renderSiegeSaveRows(d);
+ else $('siegeSavesStatus').textContent=d?.error||'无法读取存档列表';
+}
+siegeSavesEntry.onclick=openSiegeSaves;
+$('siegeSavesClose').onclick=()=>$('siegeSavesModal').classList.add('hidden');
+$('siegeSavesCopy').onclick=async()=>{
+ const key=siegeSavesKey||localStorage.getItem('gh_guest_pref')||'';
+ if(!key){$('siegeSavesStatus').textContent='当前没有游客恢复码';return;}
+ try{await navigator.clipboard.writeText(key);$('siegeSavesStatus').textContent='恢复码已复制，请妥善保存。';}
+ catch(_){$('siegeSavesRecoverInput').value=key;$('siegeSavesRecoverInput').select();$('siegeSavesStatus').textContent='已填入下方文本框，请长按复制。';}
+};
+$('siegeSavesRecover').onclick=async()=>{
+ const key=$('siegeSavesRecoverInput').value.trim().toLowerCase();
+ if(!/^[0-9a-f]{48}$/.test(key)){$('siegeSavesStatus').textContent='请输入完整的48位恢复码';return;}
+ const d=await action('siege_save_recover',{recoveryKey:key});
+ if(d?.saves){localStorage.setItem('gh_guest_pref',key);renderSiegeSaveRows(d);$('siegeSavesStatus').textContent='已恢复此游客的存档。';}
+ else $('siegeSavesStatus').textContent=d?.error||'恢复失败';
+};
+const renderBeforeSiegeSaves=render;
+render=function(){renderBeforeSiegeSaves();siegeSavesEntry.classList.toggle('hidden',!(state?.isHost&&state?.phase==='lobby'&&state?.mode==='siege'));};
+
 function liteError(message=''){ $('liteLoginError').textContent=message }
 function liteShowIdentity(){const signed=!!liteProfile; $('liteSigned').classList.toggle('hidden',!signed);$('liteLoginFields').classList.toggle('hidden',signed);if(signed){$('liteSignedName').textContent=liteProfile.name;$('liteSignedStats').textContent=`${liteProfile.points} 积分 · ${liteProfile.games} 局 · ${liteProfile.wins} 胜`}}
 async function liteAccount(type){if(liteBusy)return;liteBusy=true;liteError();try{const d=await api('/api/account',{method:'POST',body:JSON.stringify({type,accountToken,name:$('nameInput').value.trim(),pin:$('litePin').value})});if(!d.ok)throw Error(d.error);accountToken=d.accountToken||accountToken;localStorage.setItem('gh_account_token',accountToken);liteProfile=d.profile;localStorage.setItem('gh_name',liteProfile.name);$('litePin').value='';liteShowIdentity();await join()}catch(e){liteError(e.message)}finally{liteBusy=false}}
