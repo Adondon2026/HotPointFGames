@@ -99,6 +99,112 @@ def _room_join(self,data):
     return _room_join_base(self,data)
 Handler.join_player=_room_join
 
+# Persistent checkpoints are separate from transient room IDs/tokens, so a
+# dissolved room or a changed LAN address does not destroy an endless run.
+# Guest ownership uses the existing 192-bit browser secret, never IP/UA.
+SIEGE_SAVES_FILE=DATA_DIR/'gamehall_siege_endless_saves_v1.json'
+try:
+    _loaded_siege_saves=json.loads(SIEGE_SAVES_FILE.read_text(encoding='utf-8'))
+    SIEGE_SAVES=_loaded_siege_saves if isinstance(_loaded_siege_saves,dict) else {}
+except (OSError,ValueError,TypeError):
+    SIEGE_SAVES={}
+
+def _room_siege_saves_flush():
+    # All mutation routes already hold the global room lock.
+    with SAVE_WRITE_LOCK:
+        tmp=SIEGE_SAVES_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(SIEGE_SAVES,ensure_ascii=False),encoding='utf-8')
+        tmp.replace(SIEGE_SAVES_FILE)
+
+def _room_siege_saves_list(owner):
+    return [dict(slot=slot,updated=save['updated'],round=save['round'],
+                 wave=save['wave'],kills=save['kills'],players=save['players'],
+                 map=save['map'],interval=save.get('interval',3),intensity=save['intensity'])
+            for slot in ('manual','auto') if (save:=SIEGE_SAVES.get(owner,{}).get(slot))]
+
+def _room_siege_checkpoint(player,slot='manual',allow_busy=False):
+    owner=_room_pref_key(player,_ROOM_ACTIVE)
+    if not owner:return {'error':'请先建立游客身份或登录账号'},409
+    r=STATE.get('siege')
+    if (STATE.get('phase')!='siege_play' or not isinstance(r,dict) or
+            r.get('theme')!='zombie' or not r.get('zombie',{}).get('endless') or
+            r.get('phase')!='play'):
+        return {'error':'只有进行中的无尽尸潮可以存档'},409
+    if not allow_busy and (time.time()<r.get('until',0) or id(r) in _SIEGE_MANUAL_ROUNDS):
+        return {'error':'请等待本轮炮击结算后再存档'},409
+    if r.get('combatMode')!='turn':return {'error':'当前战斗模式不支持存档'},409
+    # Remove everything specific to a room identity or an in-flight replay.
+    # Game simulation state (bodies, inventory, waves, slots, projectiles and
+    # player order) is retained, including the full shared cooperative state.
+    excluded={'code','players','event','until','motionEpoch','manualFlight'}
+    raw=json.dumps({k:v for k,v in r.items() if k not in excluded},ensure_ascii=False)
+    if len(raw)>2_000_000:return {'error':'存档超过大小限制'},409
+    z=r['zombie'];snap=json.loads(raw)
+    settings={k:v for k,v in STATE['settings'].items()
+              if k.startswith('siege') and isinstance(v,(str,int,float,bool,list,dict,type(None)))}
+    entry=dict(version=1,updated=time.time(),round=z.get('round',1),
+               wave=z.get('wave',1),kills=z.get('kills',0),players=len(r['players']),
+               map=r.get('zombieMap','front'),interval=_siege_zombie_wave_interval(r),
+               intensity=r.get('zombieBuffIntensity','advanced'),
+               snapshot=snap,settings=settings)
+    SIEGE_SAVES.setdefault(owner,{})[slot]=entry
+    _room_siege_saves_flush()
+    return {'slot':slot,'saves':_room_siege_saves_list(owner)},200
+
+def _room_siege_save_action(player,action,data):
+    if player['id']!=STATE.get('hostPlayerId'):return {'error':'只有房主可以操作共享战局存档'},403
+    if action=='siege_save_recover':
+        if player.get('accountId'):return {'error':'当前已登录账号，无需游客恢复码'},409
+        secret=str(data.get('recoveryKey','')).strip().lower()
+        if not re.fullmatch(r'[0-9a-f]{48}',secret) or not SIEGE_SAVES.get('guest:'+secret):
+            return {'error':'恢复码无效，或此服务器没有对应存档'},404
+        _ROOM_ACTIVE.update(guestPref=secret,prefHost=player['id'])
+        save_state()
+    owner=_room_pref_key(player,_ROOM_ACTIVE)
+    if not owner:return {'error':'当前房间没有可用的游客身份，请从游戏厅创建房间'},409
+    if action in ('siege_save_list','siege_save_recover'):
+        result={'saves':_room_siege_saves_list(owner)}
+        if owner.startswith('guest:'):result['recoveryKey']=owner[6:]
+        return result,200
+    if action=='siege_save':return _room_siege_checkpoint(player)
+    if action=='siege_save_delete':
+        slot=data.get('slot')
+        if slot not in ('manual','auto'):return {'error':'存档位置无效'},400
+        SIEGE_SAVES.get(owner,{}).pop(slot,None);_room_siege_saves_flush()
+        return {'saves':_room_siege_saves_list(owner)},200
+    if action=='siege_save_load':
+        slot=data.get('slot')
+        entry=SIEGE_SAVES.get(owner,{}).get(slot) if slot in ('manual','auto') else None
+        if not entry or entry.get('version')!=1:return {'error':'存档不存在或版本不兼容'},404
+        if STATE.get('phase') not in ('lobby','siege_play'):
+            return {'error':'当前不能读取存档'},409
+        active=STATE.get('siege')
+        if active and STATE['phase']=='siege_play' and (time.time()<active.get('until',0) or id(active) in _SIEGE_MANUAL_ROUNDS):
+            return {'error':'请先等待当前炮击结算'},409
+        seats=sorted(STATE['players'],key=lambda p:p['id']!=STATE['hostPlayerId'])
+        if len(seats)!=entry['players'] or any(p.get('isBot') for p in seats):
+            return {'error':'存档需要 '+str(entry['players'])+' 位真人玩家，请先补齐座位再加载'},409
+        snap=entry.get('snapshot')
+        if not isinstance(snap,dict) or snap.get('theme')!='zombie' or not snap.get('zombie',{}).get('endless'):
+            return {'error':'存档内容不兼容'},409
+        saved=json.loads(json.dumps(snap,ensure_ascii=False))
+        saved.update(code=_ROOM_ACTIVE['code'],players=[dict(name=p['name'],key=p['id']) for p in seats],
+                     zombiePlayerCount=len(seats),zombieSolo=len(seats)==1,bot=False,
+                     phase='play',event=None,until=0.,motionEpoch=time.time(),
+                     zombiePhasePhysics=False,combatMode='turn',rev=saved.get('rev',0)+1)
+        if not isinstance(saved.get('turn'),int) or not 0<=saved['turn']<len(seats):return {'error':'存档回合无效'},409
+        STATE['settings'].update(entry.get('settings') or {})
+        STATE['settings'].update(siegeRulesVersion=24,siegeTheme='zombie',siegeZombieWaveMode='endless',
+                                 siegeZombieWaveInterval=_siege_zombie_wave_interval(saved))
+        STATE.update(mode='siege',siege=saved,phase='siege_play',matchId=secrets.token_hex(16),
+                     turnPlayerId=seats[saved['turn']]['id'],roundNo=saved['zombie']['round'],
+                     winnerId=None)
+        _ROOM_ACTIVE['selected']=True
+        _ROOM_ACTIVE['runtime'].pop('siegeLive',None);_ROOM_ACTIVE['runtime'].pop('siegeSync',None)
+        bump();save_state()
+        return {'loaded':True,'slot':slot},200
+    return {'error':'未知存档操作'},400
+
 _room_action_base=Handler.handle_action
 _room_public_base=public_state
 
@@ -136,6 +242,8 @@ def _room_start_siege(player,solo=False):
 
 def _room_action(self,player,action,data):
     if _ROOM_ACTIVE is None:return _room_action_base(self,player,action,data)
+    if action in ('siege_save_list','siege_save_recover','siege_save','siege_save_delete','siege_save_load'):
+        return _room_siege_save_action(player,action,data)
     if player['id']==STATE['hostPlayerId'] and not player.get('accountId') and not _ROOM_ACTIVE.get('guestPref'):
         guest=str(data.get('guestPref',''))
         if re.fullmatch(r'[0-9a-f]{48}',guest):_ROOM_ACTIVE.update(guestPref=guest,prefHost=player['id'])
@@ -297,6 +405,14 @@ def _room_siege(data):
                 else:_siege_fire(r,a,power,sel,force,cfg)
         except ValueError as e:return {'ok':False,'error':str(e)}
         _settle_match();save_state()
+        if (not live and not sync and r.get('theme')=='zombie' and
+                r.get('zombie',{}).get('endless') and r.get('phase')=='play' and
+                r.get('turn')==0 and sum(r.get('shots',[]))>0 and
+                len(set(r['shots'][:r.get('zombiePlayerCount',1)]))==1):
+            host=next((x for x in STATE['players'] if x['id']==STATE['hostPlayerId']),None)
+            if host:
+                try:_room_siege_checkpoint(host,'auto',allow_busy=True)
+                except (OSError,TypeError,ValueError) as e:print('自动存档失败:',e)
     elif kind=='rematch':
         if pid!=STATE['hostPlayerId'] or r['phase']!='over' or now<r['until']:return {'ok':False,'error':'等待房主开始下一局'}
         # Existing v0.8 matches finish under their original rules; new rounds use room settings.
